@@ -6,3 +6,6 @@ __pycache__/
 # pixi environments
 .pixi/*
 !.pixi/config.toml
+
+# data the benchmarks write for the native example
+/bench/bike_data.json

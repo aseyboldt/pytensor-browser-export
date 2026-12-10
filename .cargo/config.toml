@@ -1,0 +1,4 @@
+# WebAssembly's 128-bit SIMD for the crate and its dependencies (nuts-rs, the runtime):
+# every browser has had it since 2021.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

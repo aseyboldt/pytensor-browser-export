@@ -3,19 +3,25 @@
 // it, and the view of its results (`plots.js`): overlays of the data, the first scatter.
 
 import { Plot, html, css, BASE, readArrow, draws, summaryRows, showPlots } from "./plots.js";
+import { SOURCES, PARAMETRIZATION, parseBikes, bikeDataset } from "./bike.js";
 
-const worker = new Worker("worker.js", { type: "module" });
 const $ = (id) => document.getElementById(id);
 const [form, progressCard, status, problem, summary, plots] =
   ["settings", "progress", "status", "problem", "summary", "plots"].map($);
 const sampleButton = form.querySelector("button[type=submit]");
+const stopButton = $("stop");
 
 /// Is a sampling running? Are the models set up, for `refresh`?
 let running = false, ready = false;
 /// The model picked.
 let current = "eight_schools";
-/// The model and view of the running or last sampling, and its progress view.
+/// The running or last sampling: its model, view and chains, the message that samples a
+/// chain, the chains not started yet, per chain its latest progress (`reports`) and, once
+/// done, its draws (`traces`), and the progress card.
 let run;
+/// Per model, what the page shows of its last sampling: the progress card's contents,
+/// the status line, the summary's rows and the plots. Choosing a model shows its own.
+const shown = {};
 
 /// Whether `text` is a number.
 const numeric = (text) => text.trim() !== "" && Number.isFinite(Number(text));
@@ -212,182 +218,119 @@ function schoolsPanel(changed) {
   return { element, dataset };
 }
 
-// Stochastic volatility: daily returns, or prices to take them from, with dates if
-// there are, from the example, a CSV file or pasted text, and the days to model.
+// Bike sharing: the hourly rentals of the example, over a range of days, and how each
+// source of variance is parametrized.
 
-/// The days of the example to model at first: the crash of 2008, about 290 days.
-const EXAMPLE_RANGE = ["2008-05-05", "2009-06-30"];
-/// The days of other data to model at first: the last ones, as sampling takes longer
-/// with every day.
-const DAYS = 300;
 
-function volatilityPanel(changed) {
-  /// The table loaded, its name, and the choices made of it.
-  let table = null, source = "";
-  const dateSelect = html("select", { "aria-label": "Date column" });
-  const valueSelect = html("select", { "aria-label": "Value column" });
-  const kind = html("select", { "aria-label": "The values are" }, [
-    html("option", { value: "returns", text: "log returns" }),
-    html("option", { value: "prices", text: "prices" }),
-  ]);
-  const from = html("input", { "aria-label": "From" });
-  const to = html("input", { "aria-label": "To" });
+function bikePanel(changed) {
+  /// The example's columns (`parseBikes`) and its rentals per day, once loaded.
+  let table = null, daily = [];
+  const from = html("input", { type: "date", "aria-label": "From" });
+  const to = html("input", { type: "date", "aria-label": "To" });
   const sourceLine = html("p", { class: "note" });
   const preview = html("div");
-  const choices = html("div", { class: "choices", hidden: "" }, [
-    html("label", {}, ["Dates ", dateSelect]),
-    html("label", {}, ["Values ", valueSelect]),
-    html("label", {}, ["are ", kind]),
-    html("br"),
-    html("label", {}, ["From ", from]),
-    html("label", {}, ["to ", to]),
-  ]);
+  for (const input of [from, to]) input.addEventListener("change", changed);
 
-  /// The whole series of the table and choices: per day its log return and, if there
-  /// is a date column, its date; or the problem with it.
-  const series = () => {
-    if (!table) return { problem: "Load the example, a CSV file, or paste your data." };
-    const texts = table.columns[Number(valueSelect.value)];
-    let values = texts.map(Number);
-    const bad = values.findIndex((v) => !Number.isFinite(v));
-    if (bad >= 0) return { problem: `Row ${bad + 1} has "${texts[bad]}", not a number.` };
-    let dates = dateSelect.value === "" ? null : table.columns[Number(dateSelect.value)].map(isoDate);
-    if (dates && dates.some((d) => !d)) return { problem: "The date column has a cell that isn't a date." };
-    if (dates) {
-      // Oldest first, as some sources list the newest first.
-      const order = dates.map((_, t) => t).sort((a, b) => dates[a].localeCompare(dates[b]));
-      [dates, values] = [order.map((t) => dates[t]), order.map((t) => values[t])];
-    }
-    let returns = values;
-    if (kind.value === "prices") {
-      if (values.some((v) => v <= 0)) return { problem: "Prices must be positive." };
-      returns = values.slice(1).map((v, t) => Math.log(v / values[t]));
-      dates = dates?.slice(1) ?? null;
-    }
-    return { returns, dates };
-  };
+  // Per source, its parametrization: 1 centered, 0 non-centered.
+  const parametrization = Object.fromEntries(SOURCES.map((source) => {
+    const input = html("input", { type: "number", min: "0", max: "1", step: "0.1",
+                                  value: String(PARAMETRIZATION[source]), "aria-label": source });
+    input.addEventListener("input", changed);
+    return [source, input];
+  }));
 
-  /// Set the range inputs up for `whole`, the series, covering `range` (dates or
-  /// positions) or, without, the last `DAYS`.
-  const setRange = (whole, range) => {
-    const dated = Boolean(whole.dates);
-    for (const input of [from, to]) {
-      input.type = dated ? "date" : "number";
-      input.min = dated ? whole.dates[0] : "1";
-      input.max = dated ? whole.dates.at(-1) : String(whole.returns.length);
-    }
-    const n = whole.returns.length;
-    const [first, last] = range ?? (dated
-      ? [whole.dates[Math.max(0, n - DAYS)], whole.dates.at(-1)]
-      : [String(Math.max(1, n - DAYS + 1)), String(n)]);
-    [from.value, to.value] = [first, last];
-  };
+  const element = html("div");
+  element.append(
+    html("p", { class: "note", text:
+      "Hourly rentals of Capital Bikeshare in Washington, D.C., in 2011 and 2012, with the " +
+      "weather. A negative binomial regression of the counts: the log rate adds up effects of " +
+      "the month, the weekday, the day, the hour (for working days and the rest), the weather " +
+      "(relative to clear), the temperature (a spline), the humidity and the wind. The variance " +
+      "of the effects is split between their sources; the slopes of humidity and wind and the " +
+      "overdispersion of the counts have priors of their own. Every hour modelled adds to the " +
+      "time a draw takes." }),
+    html("p", { class: "note" }, [
+      "Data: Fanaee-T and Gama (2013), from the ",
+      html("a", { href: "https://doi.org/10.24432/C5W894", text: "UCI Machine Learning Repository" }),
+      ", CC BY 4.0.",
+    ]),
+    html("div", { class: "choices" }, [
+      html("label", {}, ["From ", from]),
+      html("label", {}, ["to ", to]),
+    ]),
+    sourceLine,
+    preview,
+    html("details", {}, [
+      html("summary", { text: "Parametrization" }),
+      html("p", { class: "note", text:
+        "Per source of variance, between centered (1) and non-centered (0): its effects are " +
+        "sd ** (1 - p) * <source>_raw, where <source>_raw has the standard deviation sd ** p." }),
+      html("div", { class: "row" }, Object.entries(parametrization).map(([source, input]) =>
+        html("label", {}, [`${source} `, input]))),
+    ]),
+  );
 
-  /// The positions in the series the range covers, from `start` to `end`, excluded.
-  const span = (whole) => {
-    if (whole.dates) {
-      const start = whole.dates.findIndex((d) => d >= from.value);
-      const end = whole.dates.findLastIndex((d) => d <= to.value) + 1;
-      return [Math.max(0, start), end];
-    }
-    return [Number(from.value) - 1, Number(to.value)];
-  };
-
-  const load = (text, name, range) => {
-    table = parseTable(text);
-    source = name;
-    const options = (select, columns, none) => select.replaceChildren(
-      ...(none ? [html("option", { value: "", text: "none" })] : []),
-      ...columns.map((k) => html("option", { value: String(k), text: table.header[k] })));
-    const all = table.header.map((_, k) => k);
-    const numbers = all.filter((k) => table.columns[k].every(numeric));
-    const dated = all.filter((k) => !numbers.includes(k) && table.columns[k].every(isoDate));
-    options(dateSelect, dated, true);
-    options(valueSelect, numbers.length ? numbers : all, false);
-    dateSelect.value = dated.length ? String(dated[0]) : "";
-    valueSelect.value = String((numbers.length ? numbers : all).at(-1) ?? "");
-    // Prices are positive and mostly far from zero; log returns are small.
-    const values = table.columns[Number(valueSelect.value)]?.map(Number) ?? [];
-    kind.value = values.every((v) => v > 0) && values.some((v) => v > 2) ? "prices" : "returns";
-    choices.hidden = false;
-    const whole = series();
-    if (!whole.problem) setRange(whole, range);
+  const loadExample = async () => {
+    const response = await fetch("examples/bike_sharing.csv");
+    table = parseBikes(await response.text());
+    for (const input of [from, to]) [input.min, input.max] = [table.date[0], table.date.at(-1)];
+    // All of it, at first.
+    [from.value, to.value] = [table.date[0], table.date.at(-1)];
+    const perDay = new Map();
+    table.date.forEach((d, i) => perDay.set(d, (perDay.get(d) ?? 0) + table.rentals[i]));
+    daily = [...perDay].map(([date, rentals]) => ({ date: new Date(date), rentals }));
     changed();
   };
 
-  const example = html("button", { type: "button", text: "Load the S&P 500 example" });
-  example.addEventListener("click", async () => {
-    const response = await fetch("examples/sp500.csv");
-    load(await response.text(), "S&P 500 daily log returns, 2008 to 2019", EXAMPLE_RANGE);
-  });
-  for (const input of [dateSelect, valueSelect, kind]) {
-    input.addEventListener("change", () => {
-      const whole = series();
-      if (!whole.problem) setRange(whole);
-      changed();
-    });
-  }
-  for (const input of [from, to]) input.addEventListener("change", changed);
-
-  const element = html("div");
-  const sources = fileSources(element, load, "date,close\n2024-01-02,4742.83\n2024-01-03,4704.81\n…");
-  element.append(
-    html("p", { class: "note", text:
-      "Daily returns of a stock or an index, with a volatility that drifts from day to day " +
-      "as a random walk, and Student-t noise for the days that jump. Each day gets its own " +
-      "volatility, so sampling takes longer with every day modelled." }),
-    html("div", { class: "row" }, [example, ...sources.picker]),
-    sources.paste,
-    sourceLine,
-    choices,
-    preview,
-  );
-
-  /// The dataset, the days in the range, or the problem with it; redraws the preview.
+  /// The dataset of the range, or the problem with it; redraws the preview.
   const dataset = () => {
-    const whole = series();
-    if (whole.problem) {
-      preview.replaceChildren();
-      sourceLine.textContent = table ? source : "";
-      return { problem: whole.problem };
-    }
-    const [start, end] = span(whole);
-    const days = end - start;
-    const dates = whole.dates?.slice(start, end) ?? null;
-    const returns = Float64Array.from(whole.returns.slice(start, end));
-    const at = (t) => (whole.dates ? new Date(whole.dates[t]) : t + 1);
-    sourceLine.textContent = `${source}: ${whole.returns.length} days, of which ` +
-      (days > 0 ? `${days} from ${dates?.[0] ?? start + 1} to ${dates?.at(-1) ?? end} are modelled.`
-                : "none are in the range.");
+    if (!table) return { problem: "Loading the data…" };
     preview.replaceChildren(Plot.plot({
-      ...BASE, height: 160,
-      x: { type: whole.dates ? "utc" : "linear", label: whole.dates ? "date" : "day" },
-      y: { label: "log return", grid: true },
+      ...BASE, height: 140,
+      x: { type: "utc", label: "date" },
+      y: { label: "rentals per day", grid: true },
       marks: [
-        ...(days > 0 ? [Plot.rectX([0], { x1: at(start), x2: at(end - 1), fill: css("--series-1"),
-                                          fillOpacity: 0.12 })] : []),
-        Plot.lineY(whole.returns, { x: (_, t) => at(t), stroke: css("--text-secondary"),
-                                    strokeWidth: 0.75 }),
+        ...(from.value && to.value ? [Plot.rectX([0], {
+          x1: new Date(from.value), x2: new Date(to.value), fill: css("--series-1"), fillOpacity: 0.15,
+        })] : []),
+        Plot.lineY(daily, { x: "date", y: "rentals", stroke: css("--text-secondary"), strokeWidth: 0.75 }),
       ],
     }));
-    if (days < 10) return { problem: "Model at least 10 days." };
+    if (!from.value || !to.value || from.value > to.value) {
+      sourceLine.textContent = "";
+      return { problem: "Choose a range of days, the first before the last." };
+    }
+    const choice = Object.fromEntries(
+      Object.entries(parametrization).map(([source, input]) => [source, Number(input.value)]));
+    if (Object.values(choice).some((p) => !(p >= 0 && p <= 1))) {
+      return { problem: "A parametrization is a number from 0 to 1." };
+    }
+    const set = bikeDataset(table, from.value, to.value, choice);
+    if (set.problem) {
+      sourceLine.textContent = "";
+      return set;
+    }
+    const { hours, days, months } = set.info;
+    sourceLine.textContent = `${hours} hours over ${days} days in ${months} ` +
+      `month${months > 1 ? "s" : ""} are modelled.`;
     return {
-      data: { returns },
-      coords: dates ? { time: dates } : {},
+      data: set.data,
+      shapes: set.shapes,
+      coords: set.coords,
       view: {
+        // With every source centered, the raw effects are the effects.
+        hide: (name) => name.endsWith("_raw"),
+        asBand: ["hour_effect", "day_effect"],
         bands: {
-          volatility: {
-            transform: Math.exp,
-            label: "scale of the returns, exp(volatility)",
-            overlay: { label: "size of the day's return",
-                       points: Array.from(returns, (r, k) => ({ k, y: Math.abs(r) })) },
-          },
+          temperature_curve: { label: "effect on the log rate" },
+          hour_profile: { label: "effect on the log rate" },
+          hour_workingday_effect: { label: "effect on the log rate" },
         },
-        scatter: { x: "step_size", y: "nu", logY: true },
+        scatter: { x: "total_sigma", y: "variance_share[day]" },
       },
     };
   };
-  return { element, dataset, loadExample: () => example.click() };
+  return { element, dataset, loadExample };
 }
 
 // The models, the picker and the sampler's settings.
@@ -396,9 +339,8 @@ const panels = $("panels");
 const MODELS = {
   eight_schools: { title: "Eight schools", settings: { chains: 4, tune: 1000, draws: 1000 },
                    panel: schoolsPanel(refresh) },
-  stochastic_volatility: { title: "Stochastic volatility",
-                           settings: { chains: 4, tune: 500, draws: 500 },
-                           panel: volatilityPanel(refresh) },
+  bike_sharing: { title: "Bike sharing", settings: { chains: 4, tune: 500, draws: 500 },
+                  panel: bikePanel(refresh) },
 };
 ready = true;
 
@@ -417,11 +359,30 @@ function choose(name) {
   picker.querySelector(`input[value=${name}]`).checked = true;
   for (const [other, model] of Object.entries(MODELS)) model.panel.element.hidden = other !== name;
   for (const [key, value] of Object.entries(MODELS[name].settings)) form.elements[key].value = value;
-  if (name === "stochastic_volatility" && !MODELS[name].loaded) {
+  if (MODELS[name].panel.loadExample && !MODELS[name].loaded) {
     MODELS[name].loaded = true;
     MODELS[name].panel.loadExample();
   }
+  show(name);
   refresh();
+}
+
+/// Show what the page has of the model `name`'s last sampling, if any.
+function show(name) {
+  const { progress = null, text = "", error = false, rows = null, sections = [] } = shown[name] ?? {};
+  progressCard.replaceChildren(...(progress ?? []));
+  progressCard.hidden = !progress;
+  status.className = error ? "error" : "";
+  status.textContent = text;
+  summary.tBodies[0].replaceChildren(...(rows ?? []));
+  summary.hidden = !rows;
+  plots.replaceChildren(...sections);
+}
+
+/// Record `state` of the model `name`'s sampling, and show it if it is the model shown.
+function record(name, state) {
+  shown[name] = { ...shown[name], ...state };
+  if (name === current) show(name);
 }
 
 /// Check the current model's dataset: the Sample button is enabled only for a valid one.
@@ -442,8 +403,9 @@ function duration(seconds) {
 /// The sampler's progress in the progress card, after nutpie's: the draws of all
 /// chains, the time so far and an estimate of the time left, and a row per chain with
 /// its draws, divergences, step size, and the gradients and log Fisher distance of
-/// its latest draw. Chains still tuning have pale bars. `update` takes a report of
-/// `sample` (src/lib.rs); `finish` the seconds it took, or null if it failed.
+/// its latest draw. Chains still tuning have pale bars. `update` takes the seconds
+/// so far and the reports of the chains (`Run::progress`, src/lib.rs); `finish` the
+/// seconds it took, or null if it failed, and whether it was stopped.
 function progressView(chains) {
   const fill = (color) => {
     const element = html("div", { class: "fill" });
@@ -459,7 +421,7 @@ function progressView(chains) {
     gradients: html("td"), logFisher: html("td"),
   });
   const rows = Array.from({ length: chains }, (_, c) => cells(c));
-  progressCard.replaceChildren(
+  const nodes = [
     html("div", { class: "head" }, [phase, time]),
     html("div", { class: "bar total" }, [totalFill]),
     html("table", {}, [
@@ -472,10 +434,10 @@ function progressView(chains) {
         row.draws, row.divergences, row.stepSize, row.gradients, row.logFisher,
       ]))),
     ]),
-  );
-  progressCard.hidden = false;
+  ];
   const number = (value, digits) => (value === null ? "–" : value.toFixed(digits));
   return {
+    nodes,
     update({ elapsed, chains }) {
       let finished = 0, total = 0, tuning = false;
       chains.forEach((chain, c) => {
@@ -493,15 +455,20 @@ function progressView(chains) {
       });
       totalFill.style.width = `${(100 * finished) / total}%`;
       phase.textContent = `${tuning ? "Tuning" : "Sampling"}: ${finished} of ${total} draws`;
-      // The chains run one after the other, so the time left is that of the draws left
-      // at the pace so far.
+      // The time left is that of the draws left at the pace so far, of all chains
+      // together, as many of them run at once.
       const left = finished ? (elapsed * (total - finished)) / finished : null;
       time.textContent = `${duration(elapsed)}` +
         (left === null ? "" : `, about ${duration(left)} left`);
     },
-    finish(seconds) {
+    finish(seconds, stopped = false) {
       if (seconds === null) {
         phase.textContent = "Failed";
+        return;
+      }
+      time.textContent = duration(seconds);
+      if (stopped) {
+        phase.textContent = "Stopped";
         return;
       }
       totalFill.style.width = "100%";
@@ -510,52 +477,131 @@ function progressView(chains) {
         row.fill.classList.remove("tuning");
       }
       phase.textContent = "Done";
-      time.textContent = duration(seconds);
     },
   };
 }
 
-form.addEventListener("submit", (event) => {
+// Sampling: a chain per web worker (`worker.js`), as many at once as the machine has
+// cores, the others queued. The wasm module is compiled once, for all workers.
+
+const wasmModule = WebAssembly.compileStreaming(fetch("pkg/browser_demo_bg.wasm"));
+/// The workers, started as needed, each with the chain it samples, if any.
+const workers = [];
+const MAX_WORKERS = Math.max(1, navigator.hardwareConcurrency || 4);
+
+/// A worker, started and sent the wasm module.
+async function startWorker() {
+  const worker = new Worker("worker.js", { type: "module" });
+  worker.postMessage({ module: await wasmModule });
+  worker.onmessage = ({ data }) => received(data);
+  return worker;
+}
+
+/// A chain's progress before it starts.
+const waiting = (settings) => ({ finished: 0, total: settings.tune + settings.draws,
+  divergences: 0, tuning: true, step_size: null, gradients: 0, log_fisher: null });
+
+form.addEventListener("submit", async (event) => {
   event.preventDefault();
   const dataset = MODELS[current].panel.dataset();
   if (dataset.problem) return;
   const settings = Object.fromEntries(
     ["seed", "chains", "tune", "draws"].map((key) => [key, Number(form.elements[key].value)]));
   settings.mass_matrix = form.elements.mass_matrix.value;
-  run = { model: current, view: dataset.view, chains: settings.chains };
+  const { chains, ...config } = settings;
+  run = {
+    model: current, view: dataset.view, chains,
+    message: { model: current, data: dataset.data, shapes: dataset.shapes,
+               coords: dataset.coords, ...config },
+    queue: Array.from({ length: chains }, (_, c) => c),
+    reports: Array.from({ length: chains }, () => waiting(settings)),
+    traces: [], error: null, stopped: false, start: performance.now(),
+    card: progressView(chains),
+  };
   running = true;
   refresh();
-  summary.hidden = true;
-  plots.replaceChildren();
-  status.className = "";
-  status.textContent = "";
-  run.progress = progressView(settings.chains);
-  worker.postMessage({ model: current, data: dataset.data, coords: dataset.coords, ...settings });
+  stopButton.hidden = false;
+  stopButton.disabled = false;
+  shown[current] = { progress: run.card.nodes };
+  show(current);
+  while (workers.length < Math.min(chains, MAX_WORKERS)) {
+    workers.push({ worker: await startWorker(), chain: null });
+  }
+  for (const slot of workers) next(slot);
+  // Stopped while the workers started.
+  if (!workers.some((s) => s.chain !== null)) finish((performance.now() - run.start) / 1000);
 });
 
-worker.onmessage = ({ data }) => {
-  if (data.progress) {
-    run.progress.update(data.progress);
+/// Give the worker of `slot` the next chain in the queue, if any.
+function next(slot) {
+  slot.chain = run.queue.shift() ?? null;
+  if (slot.chain !== null) slot.worker.postMessage({ chain: slot.chain, ...run.message });
+}
+
+/// Stop the sampling: drop the chains not started, and have the running ones stop,
+/// keeping their draws so far.
+function stop() {
+  run.stopped = true;
+  run.queue = [];
+  stopButton.disabled = true;
+  for (const slot of workers) if (slot.chain !== null) slot.worker.postMessage({ stop: true });
+}
+stopButton.addEventListener("click", stop);
+
+/// A message of the worker sampling `data.chain`.
+function received(data) {
+  const elapsed = (performance.now() - run.start) / 1000;
+  if ("progress" in data) {
+    run.reports[data.chain] = data.progress;
+    run.card.update({ elapsed, chains: run.reports });
     return;
   }
+  const slot = workers.find((s) => s.chain === data.chain);
+  if (data.error) {
+    run.error ??= `chain ${data.chain}: ${data.error}`;
+    if (!run.stopped) stop();
+  } else {
+    run.traces[data.chain] = data;
+    if (data.stopped) run.stopped = true;
+  }
+  next(slot);
+  if (workers.some((s) => s.chain !== null)) return;
+  finish(elapsed);
+}
+
+/// All chains are done, or stopped: show their draws, of the chains that have any, each
+/// cut to the shortest, so that the chains have equally many.
+function finish(seconds) {
   running = false;
   refresh();
-  run.progress.finish(data.error ? null : data.ms / 1000);
-  if (data.error) {
-    status.className = "error";
-    status.textContent = data.error;
+  stopButton.hidden = true;
+  run.card.finish(run.error ? null : seconds, run.stopped);
+  if (run.error) {
+    record(run.model, { text: run.error, error: true });
     return;
   }
-  const result = draws(readArrow(data.posterior), readArrow(data.sampleStats), run.chains);
+  const traces = run.traces.filter(Boolean)
+    .map((trace) => ({ ...trace, rows: readArrow(trace.sampleStats).rows }))
+    .filter((trace) => trace.rows > 0);
+  if (!traces.length) {
+    record(run.model, { text: "Stopped before any draws after tuning.", error: true });
+    return;
+  }
+  const rows = Math.min(...traces.map((trace) => trace.rows));
+  const result = draws(readArrow(traces.map((t) => t.posterior), rows),
+                       readArrow(traces.map((t) => t.sampleStats), rows), traces.length);
   const divergences = result.stats.values("diverging").reduce((a, b) => a + b, 0);
-  status.textContent = `${MODELS[run.model].title}: ${result.n} draws in ` +
-    `${(data.ms / 1000).toFixed(2)} s, ${divergences} divergent after tuning.`;
-  summary.tBodies[0].replaceChildren(...summaryRows(result));
-  summary.hidden = false;
-  plots.replaceChildren(...showPlots(result, run.view));
-};
+  const stopped = run.stopped
+    ? ` Stopped: ${traces.length} of ${run.chains} chains with draws, ${rows} each.` : "";
+  record(run.model, {
+    text: `${MODELS[run.model].title}: ${result.n} draws in ${seconds.toFixed(2)} s, ` +
+      `${divergences} divergent after tuning.${stopped}`,
+    rows: summaryRows(result, run.view),
+    sections: showPlots(result, run.view),
+  });
+}
 
-// `index.html?model=stochastic_volatility` picks a model, `?autostart` samples right
+// `index.html?model=bike_sharing` picks a model, `?autostart` samples right
 // away, e.g. for a headless browser.
 const query = new URLSearchParams(location.search);
 choose(MODELS[query.get("model")] ? query.get("model") : "eight_schools");

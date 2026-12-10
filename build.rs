@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 
 /// The models `src/lib.rs` links, by the name they were exported under.
-const MODELS: [&str; 2] = ["eight_schools", "stochastic_volatility"];
+const MODELS: [&str; 2] = ["eight_schools", "bike_sharing"];
 
 fn main() {
     println!("cargo:rerun-if-env-changed=DEMO_MODELS");

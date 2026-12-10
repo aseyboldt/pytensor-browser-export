@@ -7,14 +7,16 @@ import * as Plot from "https://cdn.jsdelivr.net/npm/@observablehq/plot@0.6.19/+e
 
 export { Plot };
 
-/// The draws of an Arrow IPC stream of nuts-rs's (`ExportedModel::ipc`), of all chains,
-/// one after the other: their number (`rows`); per column, its name, dims and shape,
-/// from the field's metadata (`fields`); the coords of the dims, from the schema's
-/// (`coords`); and the values of a column as floats, draw after draw, each in C order
-/// (`values(name)`, read once).
-export function readArrow(bytes) {
-  const table = tableFromIPC(bytes);
-  const fields = table.schema.fields.map(({ name, metadata }) => {
+/// The draws of Arrow IPC streams of nuts-rs's (`Run::finish`), a chain's each, the
+/// first `rows` draws of each, or all, one chain after the other: their number
+/// (`rows`); per column, its name, dims and shape, from the field's metadata (`fields`);
+/// the coords of the dims, from the schema's (`coords`); and the values of a column as
+/// floats, draw after draw, each in C order (`values(name)`, read once).
+export function readArrow(streams, rows = null) {
+  const tables = [streams].flat().map((bytes) => tableFromIPC(bytes));
+  const taken = tables.map((table) => Math.min(rows ?? table.numRows, table.numRows));
+  const total = taken.reduce((a, b) => a + b, 0);
+  const fields = tables[0].schema.fields.map(({ name, metadata }) => {
     const dims = metadata?.get("dims")?.split(",") ?? [];
     const shape = metadata?.get("shape")?.split(",").map(Number) ?? [];
     return { name, dims, shape, size: shape.reduce((a, b) => a * b, 1) };
@@ -23,19 +25,20 @@ export function readArrow(bytes) {
   const values = (name) => {
     if (read.has(name)) return read.get(name);
     const { size, dims } = fields.find((f) => f.name === name);
-    const column = table.getChild(name).toArray();
-    let flat;
-    if (!dims.length) {
-      flat = Float64Array.from(column, Number);
-    } else {
-      flat = new Float64Array(column.length * size);
-      column.forEach((draw, i) => flat.set(draw, i * size));
-    }
+    const flat = new Float64Array(total * size);
+    let row = 0;
+    tables.forEach((table, t) => {
+      const column = table.getChild(name).toArray();
+      for (let i = 0; i < taken[t]; i++, row++) {
+        if (dims.length) flat.set(column[i], row * size);
+        else flat[row] = Number(column[i]);
+      }
+    });
     read.set(name, flat);
     return flat;
   };
-  const coords = JSON.parse(table.schema.metadata?.get("coords") ?? "{}");
-  return { rows: table.numRows, fields, coords, values };
+  const coords = JSON.parse(tables[0].schema.metadata?.get("coords") ?? "{}");
+  return { rows: total, fields, coords, values };
 }
 
 /// The labels of the scalars of `field` (`readArrow`), in C order, by its dims' coords
@@ -83,6 +86,13 @@ export const BASE = {
 /// Values with more scalars than this are summarized by a plot, not listed one by one.
 const MANY = 30;
 
+/// Values over two dims whose second has at most this many coords are plotted as a band
+/// per coord of the second along the first.
+const FEW = 8;
+
+/// Whether the model's `view` hides the value `name` from the plots and the summary.
+const hidden = (view, name) => view.hide?.(name) ?? false;
+
 /// The positions of coords as a plot's x axis: dates for ISO dates, else the coords'
 /// index, labelled by the coords.
 function axisOf(coords) {
@@ -118,11 +128,11 @@ export function draws(posterior, stats, chains) {
 
 /// Mean, sd and 90% interval of every stored scalar, as table rows, but for values
 /// with many scalars, which get a row saying where they are plotted.
-export function summaryRows(result) {
+export function summaryRows(result, view = {}) {
   const { n } = result;
   const rows = [];
   const fmt = (v) => v.toFixed(2);
-  for (const field of result.posterior.fields) {
+  for (const field of result.posterior.fields.filter((f) => !hidden(view, f.name))) {
     if (field.size > MANY) {
       rows.push([field.name, `${field.size} values over ${field.dims.join(", ")}, plotted below`]);
       continue;
@@ -167,9 +177,12 @@ function forestPlot(result, field, overlay) {
   const fmt = (v) => v.toFixed(2);
   const name = field.name;
   return Plot.plot({
-    ...BASE, marginLeft: 80, height: 50 + 26 * q.length,
+    // Room for the longest label, at about 6.5 px a character.
+    ...BASE, marginLeft: Math.max(80, 12 + 6.5 * Math.max(...q.map((r) => String(r.label).length))),
+    height: 50 + 26 * q.length,
     x: { label: name, grid: true },
-    y: { domain: q.map((r) => r.k), tickFormat: (k) => q[k].label, label: null },
+    // A point scale: a domain of two numbers would read as a continuous extent.
+    y: { type: "point", domain: q.map((r) => r.k), tickFormat: (k) => q[k].label, label: null },
     color: { domain: overlay ? [POSTERIOR, overlay.label] : [POSTERIOR],
              range: [css("--series-1"), css("--series-2")], legend: true },
     marks: [
@@ -221,29 +234,76 @@ function bandPlot(result, field, { transform = (v) => v, label = field.name, ove
   });
 }
 
+/// A value over two dims, the second with few coords, e.g. an effect by hour for working
+/// days and the rest: per coord of the second, the posterior's median and 50% and 90%
+/// bands along the first.
+function profilePlot(result, field, { label = field.name } = {}) {
+  const [rows, series] = field.shape;
+  const coordsOf = (dim, length) => result.posterior.coords[dim] ??
+    Array.from({ length }, (_, k) => String(k));
+  const [xLabels, seriesLabels] = [coordsOf(field.dims[0], rows), coordsOf(field.dims[1], series)];
+  const values = result.posterior.values(field.name);
+  const { n } = result;
+  const q = [];
+  for (let j = 0; j < series; j++) {
+    for (let k = 0; k < rows; k++) {
+      const sorted = Float64Array.from({ length: n }, (_, i) => values[i * field.size + k * series + j]).sort();
+      const [q05, q25, q50, q75, q95] = [0.05, 0.25, 0.5, 0.75, 0.95].map((p) => quantile(sorted, p));
+      q.push({ k, series: String(seriesLabels[j]), label: xLabels[k], q05, q25, q50, q75, q95 });
+    }
+  }
+  const axis = axisOf(xLabels.map(String));
+  const x = (r) => axis.x[r.k];
+  const domain = seriesLabels.map(String);
+  const fmt = (v) => v.toPrecision(3);
+  return Plot.plot({
+    ...BASE, height: 260,
+    x: { ...axis.scale, label: field.dims[0] },
+    y: { label, grid: true },
+    color: { domain, range: domain.map((_, j) => css(`--chain-${j}`)),
+             legend: true },
+    marks: [
+      Plot.areaY(q, { x, y1: "q05", y2: "q95", z: "series", fill: "series", fillOpacity: 0.15 }),
+      Plot.areaY(q, { x, y1: "q25", y2: "q75", z: "series", fill: "series", fillOpacity: 0.25 }),
+      Plot.lineY(q, { x, y: "q50", z: "series", stroke: "series", strokeWidth: 1.5 }),
+      Plot.tip(q, Plot.pointerX({ x, y: "q50", z: "series", title: (r) =>
+        `${field.name}[${r.label}, ${r.series}]\nmedian ${fmt(r.q50)}\n` +
+        `50% ${fmt(r.q25)} to ${fmt(r.q75)}\n90% ${fmt(r.q05)} to ${fmt(r.q95)}` })),
+    ],
+  });
+}
+
 /// The plots of a finished sampling (`draws`), with the model's `view`: per value over
 /// one dim, its posterior along the dim's coords, with the view's `overlays` and
-/// `bands` by value name; per scalar value, its draws by chain; a scatter of two stored
-/// scalars, coloured by the draws' Fisher distance, at first the view's `scatter`; and
-/// the sampler's stats.
+/// `bands` by value name (a band for many coords or the values the view lists in
+/// `asBand`); per value over two dims, the second with few coords, a band per coord of
+/// the second; per scalar value, its draws by chain; a scatter of two stored scalars,
+/// coloured by the draws' Fisher distance, at first the view's `scatter`; and the
+/// sampler's stats. The values `view.hide(name)` is true of are left out, here and in
+/// `summaryRows`.
 export function showPlots(result, view) {
   const { chains, perChain, stats } = result;
   const chainOf = (i) => `chain ${Math.floor(i / perChain) + 1}`;
   const sections = [html("h2", { text: "Posterior" })];
 
-  for (const field of result.posterior.fields.filter((f) => f.dims.length === 1)) {
+  const shown = result.posterior.fields.filter((f) => !hidden(view, f.name));
+  for (const field of shown.filter((f) => f.dims.length === 1)) {
     const title = `${field.name}, by ${field.dims[0]}`;
-    const plot = field.size > MANY
+    const plot = field.size > MANY || view.asBand?.includes(field.name)
       ? bandPlot(result, field, view.bands?.[field.name])
       : forestPlot(result, field, view.overlays?.[field.name]);
     sections.push(html("h3", { text: title }), plot);
+  }
+  for (const field of shown.filter((f) => f.dims.length === 2 && f.shape[1] <= FEW)) {
+    sections.push(html("h3", { text: `${field.name}, by ${field.dims[0]} and ${field.dims[1]}` }),
+                  profilePlot(result, field, view.bands?.[field.name]));
   }
 
   // Scalar values: their draws in the order sampled, a line per chain, and a rug of the
   // divergent draws below.
   const divergent = stats.values("diverging");
   const divergentDraws = Array.from(divergent.keys()).filter((i) => divergent[i]);
-  const traces = result.posterior.fields.filter((f) => f.dims.length === 0).map((field) => {
+  const traces = shown.filter((f) => f.dims.length === 0).map((field) => {
     const all = result.column(field.name);
     let [lo, hi] = [Infinity, -Infinity];
     for (const v of all) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
@@ -268,7 +328,7 @@ export function showPlots(result, view) {
       Plot.legend({ color: chainScale(chains), style: BASE.style }), ...traces);
   }
 
-  sections.push(...scatterSection(result, view.scatter ?? {}, chainOf));
+  sections.push(...scatterSection(result, view.scatter ?? {}, chainOf, view));
   sections.push(html("h2", { text: "Sampler" }), ...samplerPlots(result));
   return sections;
 }
@@ -276,9 +336,10 @@ export function showPlots(result, view) {
 /// Two stored scalars against each other, each draw coloured by its Fisher distance:
 /// grey for the typical draws, the worst tenth larger and on top, from orange to red.
 /// The choices are the scalars of values with few, at first `initial`'s `x` and `y`.
-function scatterSection(result, initial, chainOf) {
+function scatterSection(result, initial, chainOf, view) {
   const { stats, perChain } = result;
-  const names = result.scalars.filter((s) => s.field.size <= MANY).map((s) => s.label);
+  const names = result.scalars.filter((s) => s.field.size <= MANY && !hidden(view, s.field.name))
+    .map((s) => s.label);
   const scatter = html("div");
   const choose = (name, selected) => html("select", { name },
     names.map((label) => html("option", { value: label, text: label,

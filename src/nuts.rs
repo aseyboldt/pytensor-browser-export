@@ -4,7 +4,7 @@
 //!
 //! ```ignore
 //! let model = ExportedModel::new(packages, METADATA, data, coords)?;
-//! let traces = sample(model.clone(), settings, None)?;
+//! let traces = sample(model.clone(), settings, None)?;  // or `start`, to draw in slices
 //! let posterior = model.ipc(traces.iter().map(|t| &t.posterior))?;
 //! ```
 //!
@@ -215,6 +215,11 @@ pub struct ExportedModel {
 }
 
 impl ExportedModel {
+    /// The length of the unconstrained vector.
+    pub fn dimension(&self) -> usize {
+        self.dim[0] as usize
+    }
+
     /// The model of `packages` and `metadata` (`<name>.json`) for `data`, a data per
     /// the metadata's, in its order, and the coords of the data's dims, which come with
     /// the dataset, e.g. the schools' names.
@@ -501,19 +506,52 @@ impl Model for ExportedModel {
     }
 }
 
+/// Start sampling `model`, storing the draws after tuning. Without nuts-rs's `parallel`
+/// feature, the chains only draw while the caller waits on the sampler
+/// (`Sampler::wait_timeout`), on the calling thread, so a caller can draw in slices and
+/// stop in between (`Sampler::abort`, which keeps the draws so far).
+pub fn start(
+    model: Arc<ExportedModel>,
+    settings: impl Settings,
+    progress: Option<ProgressCallback>,
+) -> Result<Sampler<Vec<ArrowTrace>>> {
+    let config = ArrowConfig::new().store_warmup(false);
+    Sampler::new(model, settings, config, 1, progress)
+}
+
 /// Sample `model` to the end, storing the draws after tuning, reporting the chains'
-/// progress to `progress`, if given. Without nuts-rs's `parallel` feature, every chain
-/// runs on the calling thread.
+/// progress to `progress`, if given. Every chain runs on the calling thread.
 pub fn sample(
     model: Arc<ExportedModel>,
     settings: impl Settings,
     progress: Option<ProgressCallback>,
 ) -> Result<Vec<ArrowTrace>> {
-    let config = ArrowConfig::new().store_warmup(false);
-    let sampler = Sampler::new(model, settings, config, 1, progress)?;
-    match sampler.wait_timeout(Duration::MAX) {
+    match start(model, settings, progress)?.wait_timeout(Duration::MAX) {
         SamplerWaitResult::Trace(traces) => Ok(traces),
         SamplerWaitResult::Timeout(_) => bail!("the sampler stopped before the end"),
         SamplerWaitResult::Err(err, _) => Err(err),
     }
+}
+
+/// The seed of chain `chain` of a sampling seeded `seed`, when each chain is a sampler
+/// of its own (one per web worker): nuts-rs numbers the chains of a sampler from 0, and
+/// derives their random streams from its seed and that number, so samplers of one chain
+/// each need different seeds. SplitMix64's finalizer, of the seed and the chain.
+pub fn chain_seed(seed: u64, chain: u64) -> u64 {
+    let mut z = seed ^ chain.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// For benchmarks: the log density and its gradient at `position`, `calls` times, as the
+/// sampler calls it, returning the log density.
+pub fn logp_loop(model: Arc<ExportedModel>, position: &[f64], calls: u32) -> Result<f64> {
+    let mut functions = Functions { logp: model.logp.session(), expand: model.expand.session(), arguments: vec![], model };
+    let mut gradient = vec![0.0; position.len()];
+    let mut logp = f64::NAN;
+    for _ in 0..calls {
+        logp = functions.logp(position, &mut gradient).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    }
+    Ok(logp)
 }

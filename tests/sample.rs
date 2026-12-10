@@ -93,15 +93,78 @@ fn arrow_streams_carry_dims_and_coords() {
     assert_eq!(gradient["dims"], "unconstrained_parameter");
 }
 
+/// Bike sharing data of the model's ranks and dtypes, by name: `days` days of every
+/// hour in two months, with rentals of about `mean` an hour that peak in the evening.
+fn bike_data(days: usize, mean: f64) -> HashMap<&'static str, Data> {
+    let hours = days * 24;
+    let knots = 4;
+    let data = |values: Vec<f64>, shape: Vec<usize>| Data {
+        values,
+        shape: shape.into_iter().map(|l| l as i64).collect(),
+    };
+    let per_hour = |f: &dyn Fn(usize, usize) -> f64| {
+        (0..hours).map(|i| f(i / 24, i % 24)).collect::<Vec<_>>()
+    };
+    // A basis of rows that sum to 1, as a spline's.
+    let basis = |rows: usize| {
+        let mut values = vec![0.0; rows * knots];
+        for r in 0..rows {
+            let k = r % (knots - 1);
+            values[r * knots + k] = 0.5;
+            values[r * knots + k + 1] = 0.5;
+        }
+        values
+    };
+    HashMap::from([
+        ("rentals", data(per_hour(&|_, h| (mean * (1.0 + 0.5 * (h == 18) as u8 as f64)).round()), vec![hours])),
+        ("day_index", data(per_hour(&|d, _| d as f64), vec![hours])),
+        ("hour_index", data(per_hour(&|_, h| h as f64), vec![hours])),
+        ("weather_index", data(per_hour(&|d, _| (d % 3) as f64), vec![hours])),
+        ("humidity", data(per_hour(&|_, h| ((h as f64) * 0.7).sin()), vec![hours])),
+        ("wind", data(per_hour(&|_, h| ((h as f64) * 1.3).cos()), vec![hours])),
+        ("temperature_basis", data(basis(hours), vec![hours, knots])),
+        ("day_month", data((0..days).map(|d| (d >= days / 2) as u8 as f64).collect(), vec![days])),
+        ("day_weekday", data((0..days).map(|d| (d % 7) as f64).collect(), vec![days])),
+        ("day_workingday", data((0..days).map(|d| (d % 7 < 5) as u8 as f64).collect(), vec![days])),
+        ("temperature_grid_basis", data(basis(10), vec![10, knots])),
+        ("parametrization", data(vec![1.0; 7], vec![7])),
+        ("month_number", data(vec![5.0, 6.0], vec![2])),
+    ])
+}
+
+/// The bike sharing model of `data`, in the order of its metadata.
+fn bike_model(mut data: HashMap<&'static str, Data>) -> anyhow::Result<Arc<ExportedModel>> {
+    let linked = LinkedModel::find("bike_sharing")?;
+    let metadata: serde_json::Value = serde_json::from_str(linked.metadata)?;
+    let ordered = (metadata["data"].as_array().unwrap().iter())
+        .map(|d| data.remove(d["name"].as_str().unwrap()).expect("every data"))
+        .collect();
+    ExportedModel::new(linked.packages()?, linked.metadata, ordered, HashMap::new())
+}
+
 #[test]
-fn stochastic_volatility_has_a_volatility_per_day() {
-    let days = 50;
-    let returns = (0..days).map(|t| 0.01 * ((t as f64) * 1.3).sin()).collect();
-    let linked = LinkedModel::find("stochastic_volatility").unwrap();
-    let data = vec![Data { values: returns, shape: vec![days] }];
-    let model = ExportedModel::new(linked.packages().unwrap(), linked.metadata, data, HashMap::new())
-        .unwrap();
-    let traces = sample(model, settings(DiagNutsSettings::default(), 3, 1, 50, 20), None).unwrap();
-    let volatility = traces[0].posterior.schema().field_with_name("volatility").unwrap().clone();
-    assert_eq!(volatility.metadata()["shape"], days.to_string());
+fn bike_sharing_finds_the_mean_rate() {
+    let days = 14;
+    let model = bike_model(bike_data(days, 100.0)).unwrap();
+    let traces = sample(model, settings(DiagNutsSettings::default(), 3, 2, 300, 100), None).unwrap();
+    let posterior = &traces[0].posterior;
+    let shape = |name: &str| posterior.schema().field_with_name(name).unwrap().metadata()["shape"].clone();
+    assert_eq!(shape("day_effect"), days.to_string());
+    assert_eq!(shape("hour_profile"), "24,2");
+    assert_eq!(shape("variance_share"), "7");
+    // About 100 an hour, a little more at six: the intercept, the mean log rate, is
+    // near log(100).
+    let intercept = posterior.column_by_name("intercept").unwrap().as_primitive::<Float64Type>();
+    let mean = intercept.values().iter().sum::<f64>() / intercept.len() as f64;
+    assert!((mean - 100f64.ln()).abs() < 0.2, "posterior mean of the intercept: {mean}");
+}
+
+#[test]
+fn bike_sharing_takes_a_single_month() {
+    // One month: its zero-sum effect is 0, not a failure.
+    let mut data = bike_data(7, 50.0);
+    data.insert("day_month", Data { values: vec![0.0; 7], shape: vec![7] });
+    data.insert("month_number", Data { values: vec![5.0], shape: vec![1] });
+    let model = bike_model(data).unwrap();
+    sample(model, settings(DiagNutsSettings::default(), 1, 1, 50, 10), None).unwrap();
 }
