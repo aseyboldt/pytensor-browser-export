@@ -1178,6 +1178,7 @@ checksum = "1d8f70e07b9c3962945a74e59ca1c511bba65b6419468acc217c457d93f3c740"
 [[package]]
 name = "pytensor-llvm-runtime"
 version = "0.1.0"
+source = "git+https://github.com/aseyboldt/pytensor?branch=llvm-wasm-export#0e988cd8909d5d4d36e309b69cc552602c576598"
 dependencies = [
  "faer",
  "libm",

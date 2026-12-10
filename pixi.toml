@@ -6,12 +6,35 @@ platforms = ["linux-64"]
 version = "0.1.0"
 
 [tasks]
+export-wasm = "python export_model.py model --wasm32"
+export-native = "python export_model.py model-native"
+build-web = { cmd = "wasm-pack build --release --target web --out-dir web/pkg", depends-on = ["export-wasm"] }
+serve = { cmd = "python -m http.server -d web", depends-on = ["build-web"] }
+test = { cmd = "cargo test --release", env = { DEMO_MODELS = "model-native" }, depends-on = ["export-native"] }
 
 [dependencies]
 python = ">=3.15.2"
 wasm-pack = ">=0.15.1"
+# Rust, with the standard library for the browser's target
+rust = ">=1.85"
+rust-std-wasm32-unknown-unknown = "*"
+# To build pytensor-llvm (see pytensor's pixi.toml)
+compilers = "*"
+llvmdev = "23.1.*"
+libllvm23 = "*"
+maturin = ">=1.5"
+zlib = "*"
+libxml2-devel = "*"
+zstd = "*"
+libffi = "*"
+ncurses = "*"
 
 [pypi-dependencies]
-pytensor = { path = "../pytensor", editable = true }
-pytensor-llvm = { path = "../pytensor/rust/pytensor-llvm", editable = true }
-pymc = { path = "../pymc-dev", editable = true }
+pytensor = { git = "https://github.com/aseyboldt/pytensor", branch = "llvm-wasm-export" }
+pytensor-llvm = { git = "https://github.com/aseyboldt/pytensor", branch = "llvm-wasm-export", subdirectory = "rust/pytensor-llvm" }
+pymc = { git = "https://github.com/pymc-devs/pymc", branch = "main" }
+
+[pypi-options.dependency-overrides]
+# Built from git without its tags, versioneer calls pytensor 0+untagged..., which pymc's
+# `pytensor>=3.4,<3.5` would reject.
+pytensor = { git = "https://github.com/aseyboldt/pytensor", branch = "llvm-wasm-export" }

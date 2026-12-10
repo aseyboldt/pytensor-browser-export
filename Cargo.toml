@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # Without its thread pool, as everything here runs on one thread (a web worker's).
-pytensor-llvm-runtime = { path = "../pytensor/rust/pytensor-llvm/runtime", default-features = false }
+pytensor-llvm-runtime = { git = "https://github.com/aseyboldt/pytensor", branch = "llvm-wasm-export", default-features = false }
 # Without `parallel`, the sampler runs every chain on the calling thread.
 nuts-rs = { version = "0.19.1", default-features = false, features = ["arrow"] }
 nuts-storable = "0.3.0"
