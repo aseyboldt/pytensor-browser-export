@@ -1,5 +1,7 @@
 # PyMC in the browser
 
+[Open the browser demo](https://aseyboldt.github.io/pytensor-browser-export/).
+
 PyMC models compiled by PyTensor's LLVM backend to WebAssembly
 (`pytensor.link.llvm.export`) and sampled by [nuts-rs](https://github.com/pymc-devs/nuts-rs)
 in a web worker, their draws stored with nuts-rs's Arrow backend. No Python runs in the
