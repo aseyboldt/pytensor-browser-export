@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PyMC in the browser</title>
+<style>
+  :root {
+    color-scheme: light;
+    --surface: #ffffff;
+    --border: #cfcfcf;
+    --text-primary: #191919;
+    --text-secondary: #666666;
+    --invalid: #b3261e;
+    --series-1: #257de0;
+    --series-2: #f47230;
+    --chain-0: #257de0; --chain-1: #f47230; --chain-2: #00b894; --chain-3: #f2a600;
+    --chain-4: #ee7fac; --chain-5: #008a17; --chain-6: #6a4ce2; --chain-7: #ec4647;
+    /* The Fisher distance's heat ramp: grey for typical draws, warm for the worst. */
+    --heat-0: #cfcfcf; --heat-1: #f47230; --heat-2: #a8200d;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --surface: #191919;
+      --border: #444444;
+      --text-primary: #efefef;
+      --text-secondary: #9c9c9c;
+      --invalid: #ff8a80;
+      --series-1: #338ced;
+      --series-2: #e76624;
+      --chain-0: #338ced; --chain-1: #e76624; --chain-2: #00a888; --chain-3: #d28e05;
+      --chain-4: #e24d8b; --chain-5: #0aac23; --chain-6: #9887ef; --chain-7: #eb6263;
+      --heat-0: #4d4d4d; --heat-1: #e76624; --heat-2: #ffc39e;
+    }
+  }
+  body {
+    font: 15px/1.5 system-ui, sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem;
+    background: var(--surface); color: var(--text-primary);
+    /* The background of Observable Plot's tooltips. */
+    --plot-background: var(--surface);
+  }
+  input, select, button, textarea { font: inherit; color: inherit; }
+  input:not([type=radio], [type=checkbox], [type=file]), select, textarea {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+    padding: 0.25rem 0.5rem;
+  }
+  button { background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+           padding: 0.25rem 0.9rem; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--text-secondary); }
+  button:disabled { opacity: 0.5; cursor: default; }
+  input[type=number], input[type=date] { width: 8rem; }
+  input[aria-invalid=true] { outline: 2px solid var(--invalid); outline-offset: -1px; }
+  label { margin-right: 1rem; }
+  table { border-collapse: collapse; margin-top: 1rem; }
+  th, td { padding: 0.15rem 0.8rem; text-align: right; font-variant-numeric: tabular-nums; }
+  th:first-child, td:first-child { text-align: left; }
+  thead th { border-bottom: 1px solid #999; }
+  .error, #problem { color: var(--invalid); }
+
+  #picker { display: flex; gap: 0.5rem; border: 0; padding: 0; margin: 1.5rem 0 1rem; }
+  #picker label { margin: 0; padding: 0.3rem 0.9rem; border: 1px solid var(--border);
+                  border-radius: 999px; cursor: pointer; }
+  #picker input { position: absolute; opacity: 0; }
+  #picker label:has(input:checked) { background: var(--series-1); border-color: var(--series-1);
+                                     color: #fff; }
+  #picker label:has(input:focus-visible) { outline: 2px solid var(--series-1); outline-offset: 2px; }
+
+  table.editable { margin: 0.5rem 0; }
+  table.editable td { padding: 0.1rem 0.3rem; }
+  table.editable input { width: 7rem; }
+  table.editable input.name { width: 10rem; }
+  button.remove { border: 0; background: none; color: var(--text-secondary); cursor: pointer;
+                  font-size: 1.1rem; }
+  .row { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; margin: 0.5rem 0; }
+  .file input { width: auto; }
+  .dropzone { border: 2px dashed transparent; border-radius: 8px; margin: 0 -0.6rem; padding: 0 0.6rem; }
+  .dropzone.dragging { border-color: var(--series-1); }
+  details { margin: 0.5rem 0; }
+  details textarea { display: block; width: 100%; height: 8rem; margin: 0.3rem 0; }
+  .choices { margin: 0.5rem 0; line-height: 2.2; }
+
+  .card { border: 1px solid var(--border); border-radius: 8px; padding: 0.8rem 1rem;
+          margin: 1rem 0; }
+  #settings .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(7rem, 1fr));
+                      gap: 0.8rem; }
+  #settings .fields label { display: flex; flex-direction: column; gap: 0.2rem; margin: 0;
+                            font-size: 0.85rem; color: var(--text-secondary); }
+  #settings .fields input, #settings .fields select { width: 100%; box-sizing: border-box;
+                                                      color: var(--text-primary); }
+  #settings .note { margin: 0.6rem 0 0; }
+  #settings button[type=submit] { background: var(--series-1); border-color: var(--series-1);
+                                  color: #fff; padding: 0.3rem 1.6rem; }
+
+  /* The sampler's progress, after nutpie's: all chains, then a row per chain. */
+  #progress .head { display: flex; justify-content: space-between; gap: 1rem;
+                    font-variant-numeric: tabular-nums; }
+  #progress .head .note { margin: 0; }
+  .bar { height: 0.5rem; border-radius: 999px; overflow: hidden;
+         background: color-mix(in srgb, var(--border) 60%, transparent); }
+  .bar.total { height: 0.75rem; margin: 0.4rem 0 0.2rem; }
+  .bar .fill { height: 100%; width: 0; border-radius: inherit; background: var(--series-1); }
+  .bar .fill.tuning { opacity: 0.4; }
+  #progress table { width: 100%; margin-top: 0.6rem; font-size: 0.9rem; }
+  #progress td.bar-cell { width: 35%; }
+  #progress th { font-weight: 500; color: var(--text-secondary); white-space: nowrap; }
+  .swatch { display: inline-block; width: 0.7rem; height: 0.7rem; border-radius: 2px;
+            margin-right: 0.4rem; vertical-align: -0.05rem; }
+
+  h2 { font-size: 1.15rem; margin: 2rem 0 0.2rem; }
+  h3 { font-size: 1rem; margin: 1.2rem 0 0.2rem; }
+  .note { color: var(--text-secondary); margin: 0 0 0.4rem; font-size: 0.9rem; }
+  .controls { font-size: 0.9rem; margin: 0.4rem 0; }
+  .controls select { max-width: 12rem; }
+  figure { margin: 0; }
+  #plots svg, #panels svg { max-width: 100%; height: auto; }
+</style>
+</head>
+<body>
+<h1>PyMC in the browser</h1>
+<p>PyMC models, compiled by PyTensor's LLVM backend to WebAssembly and sampled by nuts-rs
+in a web worker. No Python runs here.</p>
+
+<fieldset id="picker" aria-label="Model"></fieldset>
+<div id="panels"></div>
+
+<form id="settings" class="card">
+  <div class="fields">
+    <label>Chains <input name="chains" type="number" value="4" min="1" max="16"></label>
+    <label>Tuning draws <input name="tune" type="number" value="1000" min="0"></label>
+    <label>Draws <input name="draws" type="number" value="1000" min="1"></label>
+    <label>Mass matrix <select name="mass_matrix">
+      <option value="diag">Diagonal</option>
+      <option value="low_rank">Low rank</option>
+    </select></label>
+    <label>Seed <input name="seed" type="number" value="42" min="0"></label>
+  </div>
+  <p class="note">The low rank mass matrix also adapts to the directions in which the
+    posterior is most stretched or squeezed, for correlated parameters. Its tuning takes
+    longer with many parameters.</p>
+  <div class="row">
+    <button type="submit">Sample</button>
+    <span id="problem" role="status"></span>
+  </div>
+</form>
+
+<section id="progress" class="card" hidden></section>
+<p id="status"></p>
+<table id="summary" hidden>
+  <thead><tr><th>Parameter</th><th>Mean</th><th>SD</th><th>5%</th><th>95%</th></tr></thead>
+  <tbody></tbody>
+</table>
+<div id="plots"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

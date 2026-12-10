@@ -1,0 +1,17 @@
+[workspace]
+authors = ["Adrian Seyboldt <adrian.seyboldt@gmail.com>"]
+channels = ["conda-forge"]
+name = "pytensor-browser-demo"
+platforms = ["linux-64"]
+version = "0.1.0"
+
+[tasks]
+
+[dependencies]
+python = ">=3.15.2"
+wasm-pack = ">=0.15.1"
+
+[pypi-dependencies]
+pytensor = { path = "../pytensor", editable = true }
+pytensor-llvm = { path = "../pytensor/rust/pytensor-llvm", editable = true }
+pymc = { path = "../pymc-dev", editable = true }

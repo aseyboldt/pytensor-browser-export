@@ -1,0 +1,8 @@
+# exported packages (export_model.py), the build, and wasm-bindgen's glue
+/model*/
+__pycache__/
+/target/
+/web/pkg/
+# pixi environments
+.pixi/*
+!.pixi/config.toml
